@@ -444,6 +444,7 @@ html,body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-
 #job-hud{position:absolute;z-index:3;left:max(37px,env(safe-area-inset-left));top:max(84px,calc(env(safe-area-inset-top) + 68px));display:flex;align-items:center;gap:8px;max-width:min(430px,calc(100% - 40px));padding:7px 10px;background:#222820ed;border:1px solid #ffd07177;border-radius:8px;font:600 12px var(--sans);color:#f3e5c4}
 #job-hud[hidden]{display:none}#job-arrow{flex:none;transition:transform .2s}#job-cancel{min-width:30px;min-height:30px;border:1px solid var(--line);border-radius:6px;background:#0005;color:var(--cream)}
 @media(max-width:760px){#job-hud{left:max(18px,env(safe-area-inset-left));top:64px}}
+#save-status{display:block;min-height:1.4em;margin-top:12px;line-height:1.4}
 </style>
 </head>
 <body class="paused">
@@ -463,7 +464,7 @@ html,body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-
         <button id="garage-button" class="icon-button" type="button" aria-label="Fahrzeug wechseln" title="Fahrzeug wechseln" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="17" r="2.4"/><circle cx="19" cy="17" r="2.4"/><path d="M5 17h8l3.5-9.5h-3M16.5 7.5l2.5 9.5"/></svg>
         </button>
-        <a id="download" href="./download" class="icon-button" title="HTML herunterladen" aria-label="HTML herunterladen">
+        <a id="download" href="./index.html" download="index.html" class="icon-button" title="HTML herunterladen" aria-label="HTML herunterladen">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/></svg>
         </a>
         <button id="help-button" class="icon-button" type="button" aria-label="Steuerung anzeigen" title="Steuerung">
@@ -32659,7 +32660,7 @@ void main() {
     }
     const texture = new CanvasTexture(canvas);
     texture.flipY = false;
-    texture.anisotropy = Math.min(8, anisotropy);
+    texture.anisotropy = Math.min(GFX.aniso, anisotropy);
     return texture;
   }
   function noiseTexture() {
@@ -34145,6 +34146,23 @@ void main() {
   };
 
   // src/tuning.js — Upgrades, Kisten, Flash-Firmware (alle Preise/Wahrscheinlichkeiten stehen in TUNE_CFG)
+  // Grafikstufen (Einstellung wird getrennt vom Spielstand gespeichert und beim Start gelesen)
+  var GFX_KEY = "streetlevel.gfx.v1";
+  var GFX_LEVELS = {
+    standard: { aa: false, px: [125e4, 21e5], ceil: [4, 5], aniso: 8 },
+    high: { aa: true, px: [24e5, 42e5], ceil: [6, 6], aniso: 16 },
+    ultra: { aa: true, px: [36e5, 83e5], ceil: [7, 7], aniso: 16 }
+  };
+  var GFX = (() => {
+    const pick = { level: "high", fps: 30 };
+    try {
+      const o = JSON.parse(localStorage.getItem(GFX_KEY) || "null");
+      if (o && GFX_LEVELS[o.level]) pick.level = o.level;
+      if (o && (o.fps === 60 || o.fps === 30)) pick.fps = o.fps;
+    } catch (e) {
+    }
+    return { ...pick, ...GFX_LEVELS[pick.level] };
+  })();
   var TUNE_CFG = {
     saveKey: "streetlevel.tuning.v1",
     startMoney: 500,
@@ -34218,32 +34236,201 @@ void main() {
       const cs = C.cases[key], r = pick(cs.w, src), slot = cs.slots[rint(cs.slots.length, src)];
       return { slot, r, name: C.names[slot][r] };
     }
-    // ---------- Speicher ----------
+    // ---------- Spielstand ----------
+    const SAVE_FORMAT = "street-level-save";
+    const MAX_SAVE_BYTES = 8 * 1024 * 1024;
     const hash = (s) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
     const fresh = () => ({ v: 1, money: C.startMoney, acc: 0, uid: 1, inv: [], cases: { basic: 0, performance: 0, legendary: 0, custom: 0 }, veh: {}, flashes: 0, job: null, jobsDone: 0 });
-    function read(k) {
-      try {
-        const o = JSON.parse(localStorage.getItem(k) || "null");
-        if (o && hash(o.d) === o.s) { const d = JSON.parse(o.d); if (d && d.v === 1 && Number.isFinite(d.money)) return d; }
-      } catch (e) { }
-      return null;
+    let lastStored = null, saveNote = "", importing = false;
+
+    function envelope(state) {
+      const d = JSON.stringify(state);
+      return { d, s: hash(d), savedAt: Date.now() };
+    }
+    function unpack(value) {
+      if (!value || typeof value.d !== "string" || value.d.length > MAX_SAVE_BYTES || hash(value.d) !== value.s) {
+        throw new Error("Die Sicherungsdatei ist beschädigt oder hat ein anderes Format.");
+      }
+      const state = JSON.parse(value.d);
+      if (!state || state.v !== 1 || !Number.isFinite(state.money)) {
+        throw new Error("Diese Spielstand-Version wird nicht unterstützt.");
+      }
+      return state;
+    }
+    function stored(raw) {
+      if (raw === null) return null;
+      try { return unpack(JSON.parse(raw)); } catch { return null; }
+    }
+    function updateSaveNote(message) {
+      saveNote = message;
+      const label = document.getElementById("save-status");
+      if (label) label.textContent = message;
     }
     function load() {
-      S = read(KEY) || read(KEY + ".bak");
-      if (!S) {
-        try { const bad = localStorage.getItem(KEY); if (bad) localStorage.setItem(KEY + ".corrupt", bad); } catch (e) { }
-        S = fresh();
+      let raw = null, backup = null, unavailable = false;
+      try {
+        raw = localStorage.getItem(KEY);
+        backup = localStorage.getItem(KEY + ".bak");
+      } catch {
+        unavailable = true;
       }
+      lastStored = raw;
+      const current = stored(raw);
+      const recovered = current ? null : stored(backup);
+      S = current || recovered || fresh();
       S.money = Math.max(0, Math.floor(S.money));
+      if (unavailable) updateSaveNote("Der Browser hat die lokale Speicherung gesperrt. Du kannst deinen Fortschritt als Datei sichern.");
+      else if (recovered) updateSaveNote("Die lokale Sicherung wurde geladen.");
+      else if (current) updateSaveNote("Gespeicherter Fortschritt wurde geladen.");
+      else if (raw || backup) updateSaveNote("Der vorhandene Spielstand konnte nicht gelesen werden. Lade bei Bedarf deine Sicherungsdatei.");
+      else updateSaveNote("Automatisches Speichern ist aktiv.");
+    }
+    function writeSave(state, expected, backupState) {
+      const current = localStorage.getItem(KEY);
+      if (current !== expected) throw new Error("Der Spielstand wurde in einem anderen Tab geändert. Lade die Seite neu oder sichere zuerst deinen Stand als Datei.");
+      const next = envelope(state);
+      const previous = stored(current);
+      if (current && previous && JSON.parse(current).d === next.d) return current;
+      if (backupState || previous) {
+        localStorage.setItem(KEY + ".bak", backupState ? JSON.stringify(envelope(backupState)) : current);
+      }
+      const raw = JSON.stringify(next);
+      localStorage.setItem(KEY, raw);
+      return raw;
     }
     function save() {
-      dirty = false;
       try {
-        const old = localStorage.getItem(KEY);
-        if (old) localStorage.setItem(KEY + ".bak", old);
-        const d = JSON.stringify(S);
-        localStorage.setItem(KEY, JSON.stringify({ d, s: hash(d) }));
-      } catch (e) { console.warn("Speichern nicht möglich", e); }
+        lastStored = writeSave(S, lastStored);
+        dirty = false;
+        updateSaveNote("In diesem Browser gespeichert um " + new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) + ".");
+        return true;
+      } catch (error) {
+        dirty = true;
+        updateSaveNote(error.message || "Lokal speichern fehlgeschlagen. Sichere deinen Fortschritt als Datei.");
+        return false;
+      }
+    }
+
+    // Validate imported data before the original Garage renders any of its strings.
+    function portableState(value) {
+      const invalid = () => { throw new Error("Die Datei enthält ungültige Spieldaten."); };
+      const record = (data) => data && typeof data === "object" && !Array.isArray(data);
+      const integer = (data, min = 0, max = Number.MAX_SAFE_INTEGER) =>
+        Number.isSafeInteger(data) && data >= min && data <= max ? data : invalid();
+      const finite = (data, min, max) => Number.isFinite(data) && data >= min && data <= max ? data : invalid();
+      const tier = (data) => integer(data, 0, C.rarities.length - 1);
+      const timestamp = (data) => integer(data, 0, 8640000000000000);
+      if (!record(value) || value.v !== 1 || !Array.isArray(value.inv) || !record(value.cases) || !record(value.veh)) invalid();
+      const ids = new Set();
+      function readItem(item, expectedSlot) {
+        if (!record(item) || !Object.hasOwn(C.slots, item.slot) || (expectedSlot && item.slot !== expectedSlot)) invalid();
+        const u = integer(item.u, 1);
+        if (ids.has(u)) invalid();
+        ids.add(u);
+        const r = tier(item.r);
+        return { u, slot: item.slot, r, name: C.names[item.slot][r] };
+      }
+      const state = {
+        v: 1,
+        money: integer(value.money),
+        acc: finite(value.acc ?? 0, 0, 1),
+        uid: integer(value.uid, 1),
+        inv: value.inv.map(item => readItem(item)),
+        cases: Object.fromEntries(Object.keys(C.cases).map(key => [key, integer(value.cases[key] ?? 0)])),
+        veh: {},
+        flashes: integer(value.flashes ?? 0),
+        job: null,
+        jobsDone: integer(value.jobsDone ?? 0)
+      };
+      for (const [id, vehicle] of Object.entries(value.veh)) {
+        if (!Object.hasOwn(C.vehicles, id) || !record(vehicle) || !record(vehicle.parts) || !Array.isArray(vehicle.hist)) invalid();
+        state.veh[id] = {
+          parts: Object.fromEntries(Object.entries(vehicle.parts).map(([slot, item]) => [slot, readItem(item, slot)])),
+          fw: vehicle.fw == null ? null : tier(vehicle.fw),
+          hist: vehicle.hist.map(entry => {
+            if (!record(entry) || typeof entry.ok !== "boolean") invalid();
+            return { r: tier(entry.r), ok: entry.ok, ts: timestamp(entry.ts) };
+          }),
+          flashes: integer(vehicle.flashes ?? 0),
+          pending: null
+        };
+        if (vehicle.pending != null) {
+          if (!record(vehicle.pending)) invalid();
+          state.veh[id].pending = { r: tier(vehicle.pending.r), ts: timestamp(vehicle.pending.ts) };
+        }
+      }
+      for (const id of ids) if (id >= state.uid) invalid();
+      if (value.job != null) {
+        const job = value.job;
+        if (!record(job) || !Object.hasOwn(C.jobs.types, job.type)) invalid();
+        const count = C.jobs.types[job.type].legs.length;
+        if (!Array.isArray(job.stops) || job.stops.length !== count) invalid();
+        state.job = {
+          type: job.type,
+          idx: integer(job.idx, 0, count - 1),
+          reward: integer(job.reward),
+          stops: job.stops.map((stop, index) => {
+            if (!record(stop)) invalid();
+            return {
+              x: finite(stop.x, -100000, 100000), z: finite(stop.z, -100000, 100000),
+              label: count === 1 || index > 0 ? "Zustellung" : "Abholung"
+            };
+          })
+        };
+      }
+      return state;
+    }
+    function exportSave() {
+      const file = new Blob([JSON.stringify({ format: SAVE_FORMAT, version: 1, save: envelope(S) })], { type: "application/json" });
+      const url = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "street-level-spielstand.json";
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      updateSaveNote("Sicherungsdatei erstellt.");
+    }
+    function applyImported(state) {
+      if (!confirm("Spielstand mit " + state.money.toLocaleString("de-DE") + " Credits laden? Der bisherige Fortschritt wird als lokale Sicherung abgelegt.")) return;
+      lastStored = writeSave(state, lastStored, S);
+      S = state;
+      dirty = false;
+      cand = null;
+      note = "";
+      TUNE.riding?.applyTune();
+      jobVisuals();
+      updateSaveNote("Spielstand geladen und in diesem Browser gespeichert.");
+      render();
+    }
+    async function importSave(file) {
+      if (!file || importing || busy) return;
+      importing = true;
+      try {
+        if (file.size > MAX_SAVE_BYTES) throw new Error("Die Datei ist größer als 8 MB.");
+        const payload = JSON.parse(await file.text());
+        if (!ui.open || busy) return;
+        if (payload?.format === SAVE_FORMAT && payload.version !== 1) throw new Error("Die Sicherungsdatei hat eine andere Version.");
+        const state = portableState(unpack(payload?.format === SAVE_FORMAT ? payload.save : payload));
+        applyImported(state);
+      } catch (error) {
+        updateSaveNote(error instanceof SyntaxError ? "Die ausgewählte Datei enthält kein gültiges JSON." : error.message);
+      } finally {
+        importing = false;
+      }
+    }
+    function restoreBackup() {
+      if (busy || importing) return;
+      try {
+        const raw = localStorage.getItem(KEY + ".bak");
+        if (!raw) throw new Error("Es gibt noch keine lokale Sicherung.");
+        applyImported(portableState(unpack(JSON.parse(raw))));
+      } catch (error) { updateSaveNote(error.message); }
+    }
+    function saveTab() {
+      const text = '<p class="tn-hint">Credits, Teile, Firmware und Lieferungen werden automatisch in diesem Browser gespeichert. Für ein anderes Gerät oder eine andere Spieladresse kannst du den Spielstand als JSON mitnehmen.</p>';
+      return text + '<div class="tn-acts"><button class="tn-go" data-a="savenow">Jetzt speichern</button><button data-a="saveexport">Sicherung herunterladen</button><button data-a="saveimport">Datei laden</button><button data-a="saverestore">Lokale Sicherung laden</button></div><input id="save-file" type="file" accept=".json,application/json" aria-label="Spielstandsdatei auswählen" hidden><output id="save-status" class="tn-note" role="status"></output>';
     }
     const veh = (id) => (S.veh[id] ||= { parts: {}, fw: null, hist: [], flashes: 0, pending: null });
     // ---------- Fahrwerte (immer frisch aus Basiswerten berechnet: kein Stapeln) ----------
@@ -34285,6 +34472,7 @@ void main() {
     function earn(dm) {
       if (!S || !(dm > 0) || dm > 5) return;
       S.acc += dm * C.earnPerMeter;
+      dirty = true;
       const w = Math.floor(S.acc);
       if (w >= 1) { S.acc -= w; S.money += w; dirty = true; wallet(); }
     }
@@ -34323,13 +34511,14 @@ void main() {
     function render() {
       if (!ui) return;
       if (!S.veh[vid]) veh(vid);
-      const tabs = [["veh", "Fahrzeuge"], ["tune", "Tuning"], ["flash", "Flash Tuning"], ["cases", "Kisten"], ["jobs", "Jobs"], ["inv", "Inventar"]];
+      const tabs = [["veh", "Fahrzeuge"], ["tune", "Tuning"], ["flash", "Flash Tuning"], ["cases", "Kisten"], ["jobs", "Jobs"], ["inv", "Inventar"], ["save", "Spielstand"], ["gfx", "Grafik"]];
       ui.innerHTML = `<div class="dialog-header"><h2>GARAGE</h2><span class="tn-money">${money(S.money)}</span><button class="icon-button" data-a="close" aria-label="Schließen"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <nav class="tn-tabs">${tabs.map(([k, n]) => `<button data-a="tab" data-v="${k}" class="${tab === k ? "on" : ""}">${n}</button>`).join("")}</nav>
       <div class="tn-veh">${Object.keys(scooters).map((k) => `<button data-a="vid" data-v="${k}" class="${vid === k ? "on" : ""}">${scooters[k].label}</button>`).join("")}</div>
-      <p class="tn-note" aria-live="polite">${note}</p><div class="tn-body">${{ veh: vTab, tune: tTab, flash: fTab, cases: cTab, jobs: jTab, inv: iTab }[tab]()}</div>`;
+      <p class="tn-note" aria-live="polite">${note}</p><div class="tn-body">${{ veh: vTab, tune: tTab, flash: fTab, cases: cTab, jobs: jTab, inv: iTab, save: saveTab, gfx: gTab }[tab]()}</div>`;
       wallet();
       if (tab === "flash") fPost();
+      if (tab === "save") updateSaveNote(saveNote);
     }
     function curStats(id) { return derive(id, base(id)).stats; }
     function vTab() {
@@ -34377,7 +34566,7 @@ void main() {
       S.inv.splice(i, 1); v.parts[it.slot] = it; if (old) S.inv.push(old);
       cand = null; commit("Installiert: " + it.name);
     }
-    function commit(msg) { note = msg || ""; save(); TUNE.riding?.applyTune(); render(); }
+    function commit(msg) { note = msg || ""; if (!save()) note += " Der Browser konnte diese Änderung nicht speichern."; TUNE.riding?.applyTune(); render(); }
     const say = (m) => { note = m; render(); };
     function sell(u) {
       const i = S.inv.findIndex((x) => x.u === +u);
@@ -34399,9 +34588,16 @@ void main() {
     // ---------- Kisten ----------
     function openCase(k) {
       if (busy || !S.cases[k]) return;
+      const wasDirty = dirty;
       busy = true; tab = "cases"; S.cases[k]--;
       const win = rollItem(k);
-      win.u = S.uid++; S.inv.push(win); save(); // Ergebnis steht fest und ist gespeichert, bevor die Animation beginnt
+      win.u = S.uid++;
+      S.inv.push(win);
+      if (!save()) {
+        S.cases[k]++; S.uid--; S.inv.pop();
+        busy = false; dirty = wasDirty;
+        return say("Die Kiste konnte nicht gespeichert werden. Sie bleibt im Besitz.");
+      }
       render();
       const box = $("tn-reel-box"), W = 112, N = 56, WIN = 46, cells = [];
       for (let i = 0; i < N; i++) { const it = i === WIN ? win : rollItem(k, Math.random); cells.push(`<div class="tn-cell" ${rc(it.r)}><i></i><span>${it.name}</span></div>`); }
@@ -34443,9 +34639,15 @@ void main() {
       const v = veh(vid);
       if (busy || v.pending || flashRun) return;
       if (S.money < C.flashPrice) return say("Nicht genug Credits.");
+      const wasDirty = dirty;
       busy = true; S.money -= C.flashPrice; v.flashes++; S.flashes++;
       v.pending = { r: pick(FW.map((f) => f.w)), ts: Date.now() }; // Ergebnis steht fest und wird vor der Animation gespeichert
-      save(); render(); $("tn-flashzone").innerHTML = '<div class="tn-prog"><i id="tn-pbar"></i><b id="tn-ptxt">0 %</b></div><button data-a="skipflash">Überspringen</button>';
+      if (!save()) {
+        S.money += C.flashPrice; v.flashes--; S.flashes--; v.pending = null;
+        busy = false; dirty = wasDirty;
+        return say("Der Flash-Vorgang konnte nicht gespeichert werden. Es wurden keine Credits abgebucht.");
+      }
+      render(); $("tn-flashzone").innerHTML = '<div class="tn-prog"><i id="tn-pbar"></i><b id="tn-ptxt">0 %</b></div><button data-a="skipflash">Überspringen</button>';
       const con = $("tn-console"), step = 650; let n = 0; con.textContent = "";
       const line = () => { if (n >= LOG.length) return; con.textContent += "> " + LOG[n] + "\n"; con.scrollTop = 1e5; n++; const p = Math.round(n / LOG.length * 100); $("tn-pbar").style.width = p + "%"; $("tn-ptxt").textContent = p + " %"; tone(300 + n * 60, 0.06, "square", 0.02); };
       flashRun = { iv: setInterval(() => { line(); if (n >= LOG.length) { clearInterval(flashRun.iv); setTimeout(() => flashRun && showResult(), 500); } }, step), skip: () => { while (n < LOG.length) line(); clearInterval(flashRun.iv); showResult(); } };
@@ -34541,11 +34743,28 @@ void main() {
       setInterval(tickJob, 250);
       jobVisuals();
     }
+    // ---------- Grafik ----------
+    let gsel = { level: GFX.level, fps: GFX.fps };
+    function gTab() {
+      const L = { standard: ["Standard", "Wie bisher: sparsam, ohne Kantenglättung."], high: ["Hoch", "Kantenglättung, schärferes Bild, 16× Texturfilter, mehr Details in der Ferne."], ultra: ["Ultra", "Wie Hoch, mit noch höherer Auflösung und Detailreichweite. Braucht ein starkes Gerät."] };
+      const changed = gsel.level !== GFX.level || gsel.fps !== GFX.fps;
+      return `<p class="tn-hint">Aktiv: ${L[GFX.level][0]} · ${GFX.fps} FPS. Bei Rucklern senkt das Spiel die Auflösung automatisch selbst.</p>
+      <h4>Grafikstufe</h4><div class="tn-acts">${Object.keys(L).map((k) => `<button data-a="gfxlevel" data-v="${k}" class="${gsel.level === k ? "on" : ""}">${L[k][0]}</button>`).join("")}</div><p class="tn-hint">${L[gsel.level][1]}</p>
+      <h4>Bildrate</h4><div class="tn-acts">${[30, 60].map((f) => `<button data-a="gfxfps" data-v="${f}" class="${gsel.fps === f ? "on" : ""}">${f} FPS</button>`).join("")}</div><p class="tn-hint">60 FPS wirkt flüssiger, braucht aber mehr Akku und Leistung.</p>
+      <div class="tn-acts"><button class="tn-go" data-a="gfxapply" ${changed ? "" : "disabled"}>Übernehmen und neu laden</button></div><p class="tn-hint">Die Kantenglättung wird erst beim Neuladen aktiv. Dein Spielstand bleibt erhalten.</p>`;
+    }
+    function gfxApply() {
+      try { localStorage.setItem(GFX_KEY, JSON.stringify(gsel)); } catch (e) { return say("Einstellung konnte nicht gespeichert werden."); }
+      if (save()) location.reload(); else say("Der Spielstand konnte nicht gespeichert werden.");
+    }
     // ---------- Verdrahtung ----------
     const A = {
       close: () => ui.close(), tab: (v) => { if (!busy) { tab = v; cand = null; render(); } }, vid: (v) => { if (!busy && !flashRun) { vid = v; cand = null; render(); } },
       ride: () => { if (TUNE.riding?.choose(vid)) ui.close(); else say("Hier ist zu wenig Platz."); },
       reset: resetVehicle, cmp: (v) => { cand = v ? +v : null; render(); }, install, remove: (s) => { const v = veh(vid), p = v.parts[s]; if (p) { delete v.parts[s]; S.inv.push(p); commit("Ausgebaut: " + p.name); } },
+      savenow: () => save(), saveexport: exportSave,
+      saveimport: () => $("save-file")?.click(), saverestore: restoreBackup,
+      gfxlevel: (v) => { gsel.level = v; render(); }, gfxfps: (v) => { gsel.fps = +v; render(); }, gfxapply: gfxApply,
       startjob: startJob, canceljob: cancelJob, closejob: () => ui.close(),
       sell, buy, opencase: openCase, skipcase: () => caseRun?.finish(), flash: startFlash, skipflash: () => flashRun?.skip(), fwinstall: () => fwDecide(true), fwkeep: () => fwDecide(false),
       filter: (v) => { filter = v; render(); }
@@ -34554,12 +34773,29 @@ void main() {
       load();
       ui = $("tune");
       ui.addEventListener("click", (e) => { const b = e.target.closest("[data-a]"); if (b && !b.disabled && A[b.dataset.a] && b.tagName !== "SELECT") A[b.dataset.a](b.dataset.v); });
-      ui.addEventListener("change", (e) => { if (e.target.dataset.a === "order") { order = e.target.value; render(); } });
+      ui.addEventListener("change", (e) => {
+        if (e.target.id === "save-file") {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          importSave(file);
+        } else if (e.target.dataset.a === "order") { order = e.target.value; render(); }
+      });
       ui.addEventListener("close", () => { if (caseRun) caseRun.finish(); save(); $("view")?.focus({ preventScroll: true }); });
       $("tune-button").addEventListener("click", () => open());
       document.addEventListener("visibilitychange", () => { if (dirty) save(); });
       window.addEventListener("pagehide", () => { if (dirty) save(); });
-      window.addEventListener("storage", (e) => { if (e.key === KEY && !busy) { load(); if (ui.open) render(); wallet(); } });
+      window.addEventListener("storage", (e) => {
+        if (e.key !== KEY) return;
+        if (busy || dirty || importing) {
+          updateSaveNote("Der Spielstand wurde in einem anderen Tab geändert. Sichere deinen Stand bei Bedarf als Datei.");
+          return;
+        }
+        load();
+        TUNE.riding?.applyTune();
+        jobVisuals();
+        if (ui.open) render();
+        wallet();
+      });
       setInterval(() => { if (dirty) save(); }, 4e3);
       wallet();
       initJobs();
@@ -35050,7 +35286,9 @@ void main() {
     { ratio: 0.72, range: 870, detail: 190, tree: 290, walls: 225, treeDetail: 100 },
     { ratio: 0.95, range: 1060, detail: 275, tree: 355, walls: 305, treeDetail: 155 },
     { ratio: 1.13, range: 1240, detail: 370, tree: 430, walls: 400, treeDetail: 235 },
-    { ratio: 1.36, range: 1440, detail: 480, tree: 540, walls: 535, treeDetail: 370 }
+    { ratio: 1.36, range: 1440, detail: 480, tree: 540, walls: 535, treeDetail: 370 },
+    { ratio: 1.6, range: 1500, detail: 560, tree: 640, walls: 640, treeDetail: 460 },
+    { ratio: 2, range: 1600, detail: 680, tree: 760, walls: 760, treeDetail: 600 }
   ];
   var quality = 3;
   var restoreQualityAt = 0;
@@ -35064,7 +35302,7 @@ void main() {
   var mapRevision = 0;
   function resize() {
     const width = view.clientWidth, height = view.clientHeight;
-    const maxPixels = coarse ? 125e4 : 21e5;
+    const maxPixels = GFX.px[coarse ? 0 : 1];
     const ratio = Math.min(MOTION_PRESETS[quality].ratio, Math.sqrt(maxPixels / Math.max(1, width * height)));
     const pixelWidth = Math.max(1, Math.round(width * ratio));
     const pixelHeight = Math.max(1, Math.round(height * ratio));
@@ -35604,16 +35842,16 @@ void main() {
     trackingFrames++;
     if (now - statsAt < 1050) return;
     const fps = 1e3 * trackingFrames / (now - statsAt);
-    $2("fps").textContent = Math.min(30, Math.round(fps));
-    if (fps < 27 && quality > 0) {
-      quality = Math.max(0, quality - (fps < 20 ? 2 : 1));
+    $2("fps").textContent = Math.min(GFX.fps, Math.round(fps));
+    if (fps < GFX.fps * 0.9 && quality > 0) {
+      quality = Math.max(0, quality - (fps < GFX.fps * 0.67 ? 2 : 1));
       needsResize = true;
       visibilityDue = 0;
       restoreQualityAt = now + 12e3;
       goodIntervals = 0;
-    } else if (fps >= 29.4) {
+    } else if (fps >= GFX.fps * 0.98) {
       goodIntervals++;
-      const ceiling = coarse ? 4 : 5;
+      const ceiling = GFX.ceil[coarse ? 0 : 1];
       if (goodIntervals >= 6 && quality < ceiling && now >= restoreQualityAt) {
         quality++;
         needsResize = true;
@@ -35626,7 +35864,7 @@ void main() {
   }
   var nextRenderAt = 0;
   var lastTick = 0;
-  var interval = 1e3 / 30;
+  var interval = 1e3 / GFX.fps;
   function frame(now) {
     requestAnimationFrame(frame);
     if (document.hidden || skipRender) {
@@ -35680,7 +35918,7 @@ void main() {
   function start() {
     const canvas = document.createElement("canvas");
     canvas.setAttribute("aria-hidden", "true");
-    renderer = new WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance", alpha: false, stencil: false });
+    renderer = new WebGLRenderer({ canvas, antialias: GFX.aa, powerPreference: "high-performance", alpha: false, stencil: false });
     renderer.setClearColor(10267048);
     const gl = renderer.getContext();
     const gpuInfo = gl.getExtension("WEBGL_debug_renderer_info");
@@ -35768,7 +36006,7 @@ void main() {
   }
 })();
 </script>
-</body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a674127e3973a097',t:'MTc5NjgxOTk2Mg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a674127e3973a097',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
 <!-- LIZENZEN
 The MIT License
